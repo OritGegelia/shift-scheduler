@@ -2,9 +2,20 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 import calendar
 from .models import ShiftType, Employee, Assignment
-from datetime import date
+from .rules import check_row
+from datetime import date, timedelta
 from django.core.exceptions import ValidationError
 from django.db.models import Sum, Count
+
+def change_cell_value(start_date, shift_id):
+    if shift_id == 2:
+        return [
+            (start_date, 2),
+            (start_date + timedelta(days=1), 3),
+            (start_date + timedelta(days=2), 6),
+        ]
+    else:
+        return [(start_date, shift_id)]
 
 # Получение базовой сетки без смен
 
@@ -88,6 +99,9 @@ def schedule_view(request):
         "coverage": coverage,
         "assigments_count": assignments.count()})
 
+from django.db import transaction  # добавь к импортам вверху файла
+
+
 @api_view(['PATCH'])
 def assignment_view(request):
     employee_id = request.data.get('employee')
@@ -99,24 +113,68 @@ def assignment_view(request):
             {"error": "Нужны поля employee, date и shift_type"},
             status=400,
         )
-    
+
     try:
         new_type = ShiftType.objects.get(id=shift_type_id)
     except (ShiftType.DoesNotExist, ValueError, TypeError):
         return Response({"error": "Такого типа смены нет"}, status=400)
 
     try:
-        assignment = Assignment.objects.get(employee_id=employee_id, date=date_str)
-    except Assignment.DoesNotExist:
-        return Response({"error": "Ячейка не найдена"}, status=404)
-    except (ValueError, TypeError, ValidationError):
-        return Response({"error": "employee должен быть числом, date датой ГГГГ-ММ-ДД"}, status=400)
+        start_date = date.fromisoformat(date_str)
+    except (ValueError, TypeError):
+        return Response({"error": "date должна быть датой ГГГГ-ММ-ДД"}, status=400)
 
-    assignment.shift_type = new_type
-    assignment.save()
+    cells = change_cell_value(start_date, new_type.id)
+    
+    assignments = []
+    for cell_date, cell_type_id in cells:
+        try:
+            assignment = Assignment.objects.get(employee_id=employee_id, date=cell_date)
+        except Assignment.DoesNotExist:
+            return Response(
+                {"error": f"Ячейка на {cell_date.isoformat()} не найдена"},
+                status=404,
+            )
+        except (ValueError, TypeError, ValidationError):
+            return Response({"error": "employee должен быть числом"}, status=400)
+        assignment.shift_type_id = cell_type_id
+        assignments.append(assignment)
 
+    # Потом сохраняем все разом: либо все записи, либо ни одной
+    with transaction.atomic():
+        for assignment in assignments:
+            assignment.save()
+
+                # Берём строку сотрудника вокруг изменённых дат и проверяем её
+    first_date = min(a.date for a in assignments)
+    last_date = max(a.date for a in assignments)
+    window = Assignment.objects.filter(
+        employee_id=employee_id,
+        date__gte=first_date - timedelta(days=3),
+        date__lte=last_date + timedelta(days=3),
+    )
+    row = {a.date: a.shift_type_id for a in window}
+    violations = check_row(row)
+
+    first = assignments[0]
     return Response({
-        "employee": assignment.employee_id,
-        "date": assignment.date.isoformat(),
-        "shift_type": assignment.shift_type_id,
+        "employee": first.employee_id,
+        "date": first.date.isoformat(),
+        "shift_type": first.shift_type_id,
+        "cells": [
+            {
+                "employee": a.employee_id,
+                "date": a.date.isoformat(),
+                "shift_type": a.shift_type_id,
+            }
+            for a in assignments
+        ],
+        "warnings": [
+            {
+                "date": v["date"].isoformat(),
+                "rule": v["rule"],
+                "message": v["message"],
+            }
+            for v in violations
+        ],
     })
